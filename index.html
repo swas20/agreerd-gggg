@@ -585,12 +585,12 @@ if(connected) dot.classList.add("connected"); else dot.classList.remove("connect
 }
 
 function extractMasterId(topic, data){
+if(data && data.masterId && String(data.masterId).trim()){
+return String(data.masterId).trim();
+}
 const parts = String(topic || "").split("/");
 if(parts.length >= 3 && parts[0] === "aquasense" && parts[1].trim()){
 return parts[1].trim();
-}
-if(data && (data.masterId || data.master_id || data.master || data.deviceId || data.nodeId)){
-return String(data.masterId || data.master_id || data.master || data.deviceId || data.nodeId).trim();
 }
 return "unknown_master";
 }
@@ -606,13 +606,42 @@ function clonePayload(data){
 return JSON.parse(JSON.stringify(data || {}));
 }
 
+function pickNumber(obj, keys){
+if(!obj || typeof obj !== "object") return null;
+for(let i = 0; i < keys.length; i++){
+const val = obj[keys[i]];
+if(val === null || val === undefined || val === "") continue;
+if(typeof val === "string" && val.trim().toLowerCase() === "nan") continue;
+const num = Number(val);
+if(Number.isFinite(num)) return num;
+}
+return null;
+}
+
+function formatMetric(val, decimals, unit){
+if(val === null || val === undefined || !Number.isFinite(val)){
+return "--";
+}
+return `${val.toFixed(decimals)}${unit ? " " + unit : ""}`;
+}
+
+function formatUptime(sec){
+if(sec === null || sec === undefined || !Number.isFinite(sec) || sec < 0) return "--";
+const s = Math.floor(sec);
+const h = Math.floor(s / 3600);
+const m = Math.floor((s % 3600) / 60);
+const rem = s % 60;
+if(h > 0) return `${h}h ${m}m`;
+if(m > 0) return `${m}m ${rem}s`;
+return `${rem}s`;
+}
+
 function handleMasterTelemetry(topic, data){
 const masterId = extractMasterId(topic, data);
 const now = Date.now();
 const isOnline = isMasterPayloadOnline(data);
 const prev = masterNodes.get(masterId);
 
-// Merge shallowly per master so partial updates don't wipe unrelated master fields
 const mergedData = Object.assign({}, prev ? prev.data : {}, clonePayload(data));
 if(!Array.isArray(data.nodes) && prev && Array.isArray(prev.data.nodes)){
 mergedData.nodes = prev.data.nodes;
@@ -790,23 +819,27 @@ const masterId = entry.id;
 const data = entry.data || {};
 const secondsAgo = Math.max(0, Math.round((Date.now() - entry.lastSeen) / 1000));
 
-const distance = Number(data.waterDistance || 0);
-const levelCm = Number(data.waterLevelCm || 0);
-let levelPercent = Number(data.waterLevelPercent || 0);
+const distance = pickNumber(data, ["waterDistance"]);
+const levelCm = pickNumber(data, ["waterLevelCm"]);
+let levelPercent = pickNumber(data, ["waterLevelPercent"]);
+if(levelPercent !== null){
 if(levelPercent < 0) levelPercent = 0;
 if(levelPercent > 100) levelPercent = 100;
+}
 
-const tankHeightText = data.tankHeight !== undefined
-? `${Number(data.tankHeight).toFixed(0)} cm`
-: "N/A";
+const tankHeight = pickNumber(data, ["tankHeight"]);
+const tankHeightText = tankHeight !== null ? `${tankHeight.toFixed(0)} cm` : "--";
 
-const pumpRaw = data.pumpState !== undefined ? data.pumpState : (data.pump || "OFF");
-const pumpStr = String(pumpRaw).toUpperCase();
+const pumpRaw = data.pumpState !== undefined ? data.pumpState : data.pump;
+const pumpStr = String(pumpRaw === undefined || pumpRaw === null ? "" : pumpRaw).toUpperCase();
 const isPumpOn = (pumpRaw === true || pumpRaw === 1 || pumpStr === "ON" || pumpStr === "1" || pumpStr === "TRUE");
 
-const masterFlow = Number(data.masterFlow || 0);
-const masterTotal = Number(data.masterTotal || 0);
+const masterFlow = pickNumber(data, ["masterFlow"]);
+const masterTotal = pickNumber(data, ["masterTotal"]);
+const uptimeSec = pickNumber(data, ["uptime"]);
 const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+
+const visualHeight = levelPercent !== null ? levelPercent : 0;
 
 const section = document.createElement("div");
 section.className = "master-section";
@@ -819,14 +852,14 @@ section.innerHTML = `
     <span>📡 Master Node: ${escapeHTML(masterId)}</span>
     <span class="master-badge">ONLINE</span>
   </div>
-  <div class="master-meta">Topic: <code>${escapeHTML(entry.topic)}</code> • ${secondsAgo}s ago</div>
+  <div class="master-meta">Topic: <code>${escapeHTML(entry.topic)}</code> • Uptime: ${escapeHTML(formatUptime(uptimeSec))} • ${secondsAgo}s ago</div>
 </div>
 
 <div class="grid">
   <div class="card">
     <div class="icon">💧 Tank Level</div>
-    <div class="big-value">${levelPercent.toFixed(1)} %</div>
-    <div class="small">H: ${levelCm.toFixed(1)}cm | D: ${distance.toFixed(1)}cm</div>
+    <div class="big-value">${formatMetric(levelPercent, 1, "%")}</div>
+    <div class="small">H: ${formatMetric(levelCm, 1, "cm")} | D: ${formatMetric(distance, 1, "cm")}</div>
   </div>
 
   <div class="card">
@@ -840,8 +873,8 @@ section.innerHTML = `
 
   <div class="card">
     <div class="icon">Master Flow</div>
-    <div class="big-value">${masterFlow.toFixed(2)} L/m</div>
-    <div class="small">Total: ${masterTotal.toFixed(2)} L</div>
+    <div class="big-value">${formatMetric(masterFlow, 2, "L/m")}</div>
+    <div class="small">Total: ${formatMetric(masterTotal, 2, "L")}</div>
   </div>
 
   <div class="card">
@@ -853,8 +886,8 @@ section.innerHTML = `
   <div class="card">
     <h3>🛢 Tank Visual</h3>
     <div class="tank-box">
-      <div class="tank"><div class="water" style="height:${levelPercent}%"></div></div>
-      <div><div class="tank-percent">${levelPercent.toFixed(1)}%</div><p class="small">Ultrasonic</p></div>
+      <div class="tank"><div class="water" style="height:${visualHeight}%"></div></div>
+      <div><div class="tank-percent">${formatMetric(levelPercent, 1, "%")}</div><p class="small">Ultrasonic</p></div>
     </div>
   </div>
 </div>
@@ -936,29 +969,30 @@ container.innerHTML = `<div class="card"><h3>No Customer Nodes</h3><p class="sma
 return;
 }
 nodes.forEach(node => {
-const id = node.id || "--";
-const flow = Number(node.flow || 0);
-const total = Number(node.total || 0);
-const m1 = Number(node.m1 || 0);
-const m2 = Number(node.m2 || 0);
-const temp = Number(node.temp || 0);
-const hum = Number(node.hum || 0);
-const rssi = Number(node.rssi || 0);
-const online = node.online === true;
-const valve1 = normalizeValve(node.valve1);
-const valve2 = normalizeValve(node.valve2);
+const id = (node && node.id !== undefined && node.id !== null) ? String(node.id) : "--";
+const flow = pickNumber(node, ["flow"]);
+const total = pickNumber(node, ["total"]);
+const m1 = pickNumber(node, ["m1"]);
+const m2 = pickNumber(node, ["m2"]);
+const temp = pickNumber(node, ["temp"]);
+const hum = pickNumber(node, ["hum"]);
+const rssi = pickNumber(node, ["rssi"]);
+const online = node && node.online === true;
+const valve1 = normalizeValve(node ? node.valve1 : null);
+const valve2 = normalizeValve(node ? node.valve2 : null);
+
 const card = document.createElement("div");
 card.className = "node-card";
 card.innerHTML = `
 <div class="node-title"><h2>Node ${escapeHTML(id)}</h2><span class="status ${online ? "online" : "offline"}">${online ? "ONLINE" : "OFFLINE"}</span></div>
 <div class="node-data">
-<div class="data-box"><div class="data-label">Flow Rate</div><div class="data-value">${flow.toFixed(2)} L/min</div></div>
-<div class="data-box"><div class="data-label">Total Water</div><div class="data-value">${total.toFixed(2)} L</div></div>
-<div class="data-box"><div class="data-label">Soil M1</div><div class="data-value">${m1.toFixed(0)} %</div></div>
-<div class="data-box"><div class="data-label">Soil M2</div><div class="data-value">${m2.toFixed(0)} %</div></div>
-<div class="data-box"><div class="data-label">Temp</div><div class="data-value">${temp.toFixed(1)} °C</div></div>
-<div class="data-box"><div class="data-label">Humidity</div><div class="data-value">${hum.toFixed(1)} %</div></div>
-<div class="data-box"><div class="data-label">Signal</div><div class="data-value">${rssi} dBm</div></div>
+<div class="data-box"><div class="data-label">Flow Rate</div><div class="data-value">${formatMetric(flow, 2, "L/min")}</div></div>
+<div class="data-box"><div class="data-label">Total Water</div><div class="data-value">${formatMetric(total, 2, "L")}</div></div>
+<div class="data-box"><div class="data-label">Soil M1</div><div class="data-value">${formatMetric(m1, 0, "%")}</div></div>
+<div class="data-box"><div class="data-label">Soil M2</div><div class="data-value">${formatMetric(m2, 0, "%")}</div></div>
+<div class="data-box"><div class="data-label">Temp</div><div class="data-value">${formatMetric(temp, 1, "°C")}</div></div>
+<div class="data-box"><div class="data-label">Humidity</div><div class="data-value">${formatMetric(hum, 1, "%")}</div></div>
+<div class="data-box"><div class="data-label">Signal</div><div class="data-value">${rssi !== null ? rssi + " dBm" : "--"}</div></div>
 <div class="data-box"><div class="data-label">ID</div><div class="data-value">${escapeHTML(id)}</div></div>
 </div>
 <div class="valve-section">
