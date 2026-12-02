@@ -418,7 +418,6 @@ footer{ background:#263238; color:white; text-align:center; padding:12px; font-s
     .master-popup-panel{ margin:8px auto; padding:12px; }
     .master-scope-control select{ min-width:160px; }
 }
-
 </style>
 </head>
 <body>
@@ -457,7 +456,7 @@ footer{ background:#263238; color:white; text-align:center; padding:12px; font-s
 
 <section id="dashboardPage" class="page">
 <div class="dashboard-header">
-<div><h1>AQUASENSE Dashboard</h1><p class="small">Real-time horizontal multi-master irrigation monitoring and control</p></div>
+<div><h1>AQUASENSE Dashboard</h1><p class="small">Independent real-time monitoring and control across all active master nodes</p></div>
 <div class="header-right">
 <div class="connection"><div id="mqttDot" class="dot"></div><span id="mqttStatus">MQTT Disconnected</span></div>
 </div>
@@ -469,7 +468,7 @@ footer{ background:#263238; color:white; text-align:center; padding:12px; font-s
 <div class="master-scope-control">
   <label for="masterScopeSelect">Scope</label>
   <select id="masterScopeSelect" onchange="openSelectedMaster()">
-    <option value="">Select master node...</option>
+    <option value="">All masters (overview)</option>
   </select>
 </div>
 <div class="search-box">
@@ -509,12 +508,13 @@ footer{ background:#263238; color:white; text-align:center; padding:12px; font-s
 
 <script>
 const MQTT_BROKER = "wss://broker.hivemq.com:8884/mqtt";
-const MQTT_LIVE_TOPIC = "aquasense/moses_kaaga_9x7p2/live";
 const MQTT_ALL_LIVE_TOPIC = "aquasense/+/live";
 const MASTER_ONLINE_TIMEOUT_MS = 30000;
 
+// Independent state per masterId
 const masterNodes = new Map();
 let masterSearchQuery = "";
+let activePopupMasterId = "";
 let onlineMastersTimer = null;
 let mqttClient = null;
 
@@ -535,6 +535,7 @@ document.getElementById("loginMessage").innerText = "Invalid username or passwor
 
 function logout(){
 stopOnlineMastersWatcher();
+closeMasterPopup();
 if(mqttClient){ try{ mqttClient.end(); }catch(e){} }
 document.getElementById("mainApp").style.display = "none";
 document.getElementById("loginPage").style.display = "flex";
@@ -551,22 +552,29 @@ function connectMQTT(){
 if(mqttClient){ try{ mqttClient.end(true); }catch(e){} }
 setMQTTStatus("Connecting...", false);
 const clientId = "AquaSenseWeb_" + Math.random().toString(16).substring(2,10);
-mqttClient = mqtt.connect(MQTT_BROKER, { clientId:clientId, clean:true, connectTimeout:10000, reconnectPeriod:5000, keepalive:60 });
+mqttClient = mqtt.connect(MQTT_BROKER, {
+clientId: clientId,
+clean: true,
+connectTimeout: 10000,
+reconnectPeriod: 5000,
+keepalive: 60
+});
 mqttClient.on("connect", function(){
 setMQTTStatus("MQTT Connected", true);
-mqttClient.subscribe(MQTT_LIVE_TOPIC, function(error){});
-mqttClient.subscribe(MQTT_ALL_LIVE_TOPIC, function(error){});
+mqttClient.subscribe(MQTT_ALL_LIVE_TOPIC, { qos: 0 });
 });
-mqttClient.on("message", function(topic,message){
+mqttClient.on("message", function(topic, message){
 if(!topic.endsWith("/live")) return;
 try{
-const data = JSON.parse(message.toString());
-handleMasterTelemetry(topic, data);
-} catch(error){ console.error("Invalid MQTT JSON:", error); }
+const parsed = JSON.parse(message.toString());
+handleMasterTelemetry(topic, parsed);
+} catch(error){
+console.error("Invalid MQTT JSON on topic", topic, ":", error);
+}
 });
 mqttClient.on("reconnect", function(){ setMQTTStatus("Reconnecting...", false); });
 mqttClient.on("offline", function(){ setMQTTStatus("MQTT Offline", false); });
-mqttClient.on("error", function(error){ setMQTTStatus("MQTT Error", false); });
+mqttClient.on("error", function(){ setMQTTStatus("MQTT Error", false); });
 mqttClient.on("close", function(){ setMQTTStatus("MQTT Disconnected", false); });
 }
 
@@ -577,36 +585,51 @@ if(connected) dot.classList.add("connected"); else dot.classList.remove("connect
 }
 
 function extractMasterId(topic, data){
+const parts = String(topic || "").split("/");
+if(parts.length >= 3 && parts[0] === "aquasense" && parts[1].trim()){
+return parts[1].trim();
+}
 if(data && (data.masterId || data.master_id || data.master || data.deviceId || data.nodeId)){
 return String(data.masterId || data.master_id || data.master || data.deviceId || data.nodeId).trim();
 }
-const parts = String(topic || "").split("/");
-if(parts.length >= 3 && parts[0] === "aquasense"){
-return parts[1].trim();
-}
-return "moses_kaaga_9x7p2";
+return "unknown_master";
 }
 
 function isMasterPayloadOnline(data){
-if(data && data.online === false) return false;
-if(data && data.status && String(data.status).toLowerCase() === "offline") return false;
+if(!data || typeof data !== "object") return false;
+if(data.online === false) return false;
+if(data.status && String(data.status).toLowerCase() === "offline") return false;
 return true;
+}
+
+function clonePayload(data){
+return JSON.parse(JSON.stringify(data || {}));
 }
 
 function handleMasterTelemetry(topic, data){
 const masterId = extractMasterId(topic, data);
 const now = Date.now();
 const isOnline = isMasterPayloadOnline(data);
+const prev = masterNodes.get(masterId);
+
+// Merge shallowly per master so partial updates don't wipe unrelated master fields
+const mergedData = Object.assign({}, prev ? prev.data : {}, clonePayload(data));
+if(!Array.isArray(data.nodes) && prev && Array.isArray(prev.data.nodes)){
+mergedData.nodes = prev.data.nodes;
+}
 
 masterNodes.set(masterId, {
 id: masterId,
 topic: topic,
-data: data,
+data: mergedData,
 lastSeen: now,
 online: isOnline
 });
 
 renderAllMasterDashboards();
+if(activePopupMasterId === masterId){
+refreshOpenMasterPopup();
+}
 }
 
 function getOnlineMasterNodes(){
@@ -662,7 +685,10 @@ el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
 
 function startOnlineMastersWatcher(){
 stopOnlineMastersWatcher();
-onlineMastersTimer = setInterval(renderAllMasterDashboards, 5000);
+onlineMastersTimer = setInterval(function(){
+renderAllMasterDashboards();
+if(activePopupMasterId) refreshOpenMasterPopup();
+}, 5000);
 }
 
 function stopOnlineMastersWatcher(){
@@ -673,118 +699,93 @@ onlineMastersTimer = null;
 }
 
 function sendCommand(masterId, command){
-if(!mqttClient || !mqttClient.connected){ alert("MQTT is not connected."); return; }
-const targetTopic = `aquasense/${masterId}/cmd`;
-const payload = { ...command, masterId: masterId };
-mqttClient.publish(targetTopic, JSON.stringify(payload), {qos:0, retain:false});
-console.log("COMMAND SENT TO", targetTopic, ":", payload);
+if(!mqttClient || !mqttClient.connected){
+alert("MQTT is not connected.");
+return;
 }
-function pumpCommand(masterId, state){ sendCommand(masterId, { pump:state }); }
-function valveCommand(masterId, node, action){ sendCommand(masterId, { node:String(node), action:action }); }
+const cleanMasterId = String(masterId || "").trim();
+if(!cleanMasterId) return;
+const targetTopic = `aquasense/${cleanMasterId}/cmd`;
+const payload = Object.assign({}, command, { masterId: cleanMasterId });
+mqttClient.publish(targetTopic, JSON.stringify(payload), { qos: 0, retain: false });
+}
+
+function pumpCommand(masterId, state){
+sendCommand(masterId, { pump: state });
+}
+
+function valveCommand(masterId, node, action){
+sendCommand(masterId, { node: String(node), action: action });
+}
 
 function updateMasterScopeOptions(onlineList){
-  const select = document.getElementById("masterScopeSelect");
-  if(!select) return;
-  const previousValue = select.value;
-  select.innerHTML = '<option value="">Select master node...</option>';
-  onlineList.forEach(entry => {
-    const option = document.createElement("option");
-    option.value = entry.id;
-    option.textContent = entry.id;
-    select.appendChild(option);
-  });
-  if(onlineList.some(entry => entry.id === previousValue)){
-    select.value = previousValue;
-  } else {
-    select.value = "";
-    closeMasterPopup();
-  }
+const select = document.getElementById("masterScopeSelect");
+if(!select) return;
+const previousValue = select.value;
+select.innerHTML = '<option value="">All masters (overview)</option>';
+onlineList.forEach(entry => {
+const option = document.createElement("option");
+option.value = entry.id;
+option.textContent = entry.id;
+select.appendChild(option);
+});
+if(previousValue && onlineList.some(entry => entry.id === previousValue)){
+select.value = previousValue;
+} else {
+select.value = "";
+if(activePopupMasterId && !onlineList.some(entry => entry.id === activePopupMasterId)){
+closeMasterPopup();
+}
+}
 }
 
 function openSelectedMaster(){
-  const select = document.getElementById("masterScopeSelect");
-  const masterId = select ? select.value : "";
-  if(!masterId) return;
-  const source = document.getElementById("masterSection_" + masterId);
-  const content = document.getElementById("masterPopupContent");
-  if(!source || !content) return;
-  content.innerHTML = "";
-  const copy = source.cloneNode(true);
-  copy.removeAttribute("id");
-  content.appendChild(copy);
-  document.getElementById("masterPopupTitle").textContent = "Master Node: " + masterId;
-  document.getElementById("masterPopup").classList.add("open");
-  document.body.style.overflow = "hidden";
+const select = document.getElementById("masterScopeSelect");
+const masterId = select ? select.value : "";
+if(!masterId){
+closeMasterPopup();
+return;
+}
+activePopupMasterId = masterId;
+refreshOpenMasterPopup();
+document.getElementById("masterPopup").classList.add("open");
+document.body.style.overflow = "hidden";
+}
+
+function refreshOpenMasterPopup(){
+if(!activePopupMasterId) return;
+const entry = masterNodes.get(activePopupMasterId);
+const content = document.getElementById("masterPopupContent");
+const titleEl = document.getElementById("masterPopupTitle");
+if(!entry || !entry.online || (Date.now() - entry.lastSeen > MASTER_ONLINE_TIMEOUT_MS) || !content){
+closeMasterPopup();
+return;
+}
+if(titleEl) titleEl.textContent = "Master Node: " + entry.id;
+content.innerHTML = "";
+content.appendChild(createMasterSectionElement(entry, true));
 }
 
 function closeMasterPopup(){
-  const popup = document.getElementById("masterPopup");
-  if(popup) popup.classList.remove("open");
-  const content = document.getElementById("masterPopupContent");
-  if(content) content.innerHTML = "";
-  document.body.style.overflow = "";
+activePopupMasterId = "";
+const select = document.getElementById("masterScopeSelect");
+if(select) select.value = "";
+const popup = document.getElementById("masterPopup");
+if(popup) popup.classList.remove("open");
+const content = document.getElementById("masterPopupContent");
+if(content) content.innerHTML = "";
+document.body.style.overflow = "";
 }
 
 function closeMasterPopupOnBackdrop(event){
-  if(event.target && event.target.id === "masterPopup") closeMasterPopup();
+if(event.target && event.target.id === "masterPopup") closeMasterPopup();
 }
 
 document.addEventListener("keydown", function(event){
-  if(event.key === "Escape") closeMasterPopup();
+if(event.key === "Escape") closeMasterPopup();
 });
 
-function renderAllMasterDashboards(){
-const onlineList = getOnlineMasterNodes();
-const filteredList = onlineList.filter(entry => matchesSearchFilter(entry, masterSearchQuery));
-
-const countEl = document.getElementById("onlineMasterCount");
-const filteredLabelEl = document.getElementById("filteredCountLabel");
-const listEl = document.getElementById("onlineMasterNodesList");
-const container = document.getElementById("allMastersContainer");
-
-if(countEl) countEl.innerText = onlineList.length;
-if(filteredLabelEl){
-filteredLabelEl.innerText = masterSearchQuery
-? ` • Showing ${filteredList.length} of ${onlineList.length}`
-: "";
-}
-
-if(listEl){
-if(onlineList.length === 0){
-listEl.innerHTML = `<span class="master-empty">No online master nodes detected yet.</span>`;
-} else if(filteredList.length === 0){
-listEl.innerHTML = `<span class="master-empty">No master matches "${escapeHTML(masterSearchQuery)}".</span>`;
-} else {
-listEl.innerHTML = "";
-filteredList.forEach(entry => {
-const chip = document.createElement("button");
-chip.type = "button";
-chip.className = "master-chip";
-chip.onclick = () => scrollToMaster(entry.id);
-chip.innerHTML = `<span class="master-chip-dot"></span><span>${escapeHTML(entry.id)}</span>`;
-listEl.appendChild(chip);
-});
-}
-}
-
-if(!container) return;
-if(onlineList.length === 0){
-container.innerHTML = `<div class="card masters-empty-span"><h3>No Online Master Nodes</h3><p class="small">Waiting for active master nodes publishing to <code>aquasense/+/live</code>...</p></div>`;
-return;
-}
-
-if(filteredList.length === 0){
-container.innerHTML = `
-<div class="card masters-empty-span">
-  <h3>No Matching Master Dashboard</h3>
-  <p class="small" style="margin-bottom:8px;">No online master or customer node matched "<strong>${escapeHTML(masterSearchQuery)}</strong>".</p>
-  <button type="button" class="btn-blue" onclick="clearMasterSearch()">Show All Masters (${onlineList.length})</button>
-</div>`;
-return;
-}
-
-container.innerHTML = "";
-filteredList.forEach(entry => {
+function createMasterSectionElement(entry, isPopupClone){
 const masterId = entry.id;
 const data = entry.data || {};
 const secondsAgo = Math.max(0, Math.round((Date.now() - entry.lastSeen) / 1000));
@@ -797,9 +798,9 @@ if(levelPercent > 100) levelPercent = 100;
 
 const tankHeightText = data.tankHeight !== undefined
 ? `${Number(data.tankHeight).toFixed(0)} cm`
-: "5MTRS";
+: "N/A";
 
-let pumpRaw = data.pumpState !== undefined ? data.pumpState : (data.pump || "OFF");
+const pumpRaw = data.pumpState !== undefined ? data.pumpState : (data.pump || "OFF");
 const pumpStr = String(pumpRaw).toUpperCase();
 const isPumpOn = (pumpRaw === true || pumpRaw === 1 || pumpStr === "ON" || pumpStr === "1" || pumpStr === "TRUE");
 
@@ -809,7 +810,9 @@ const nodes = Array.isArray(data.nodes) ? data.nodes : [];
 
 const section = document.createElement("div");
 section.className = "master-section";
+if(!isPopupClone){
 section.id = "masterSection_" + masterId;
+}
 section.innerHTML = `
 <div class="master-section-header">
   <div class="master-section-title">
@@ -863,9 +866,66 @@ section.innerHTML = `
 <div class="nodes-grid"></div>
 `;
 
-container.appendChild(section);
 const nodesGridEl = section.querySelector(".nodes-grid");
 renderNodes(nodesGridEl, masterId, nodes);
+return section;
+}
+
+function renderAllMasterDashboards(){
+const onlineList = getOnlineMasterNodes();
+updateMasterScopeOptions(onlineList);
+
+const filteredList = onlineList.filter(entry => matchesSearchFilter(entry, masterSearchQuery));
+
+const countEl = document.getElementById("onlineMasterCount");
+const filteredLabelEl = document.getElementById("filteredCountLabel");
+const listEl = document.getElementById("onlineMasterNodesList");
+const container = document.getElementById("allMastersContainer");
+
+if(countEl) countEl.innerText = onlineList.length;
+if(filteredLabelEl){
+filteredLabelEl.innerText = masterSearchQuery
+? ` • Showing ${filteredList.length} of ${onlineList.length}`
+: "";
+}
+
+if(listEl){
+if(onlineList.length === 0){
+listEl.innerHTML = `<span class="master-empty">No online master nodes detected yet.</span>`;
+} else if(filteredList.length === 0){
+listEl.innerHTML = `<span class="master-empty">No master matches "${escapeHTML(masterSearchQuery)}".</span>`;
+} else {
+listEl.innerHTML = "";
+filteredList.forEach(entry => {
+const chip = document.createElement("button");
+chip.type = "button";
+chip.className = "master-chip";
+chip.onclick = () => scrollToMaster(entry.id);
+chip.innerHTML = `<span class="master-chip-dot"></span><span>${escapeHTML(entry.id)}</span>`;
+listEl.appendChild(chip);
+});
+}
+}
+
+if(!container) return;
+if(onlineList.length === 0){
+container.innerHTML = `<div class="card masters-empty-span"><h3>No Online Master Nodes</h3><p class="small">Waiting for active master nodes publishing to <code>aquasense/+/live</code>...</p></div>`;
+return;
+}
+
+if(filteredList.length === 0){
+container.innerHTML = `
+<div class="card masters-empty-span">
+  <h3>No Matching Master Dashboard</h3>
+  <p class="small" style="margin-bottom:8px;">No online master or customer node matched "<strong>${escapeHTML(masterSearchQuery)}</strong>".</p>
+  <button type="button" class="btn-blue" onclick="clearMasterSearch()">Show All Masters (${onlineList.length})</button>
+</div>`;
+return;
+}
+
+container.innerHTML = "";
+filteredList.forEach(entry => {
+container.appendChild(createMasterSectionElement(entry, false));
 });
 }
 
@@ -915,13 +975,24 @@ function normalizeValve(value){
 if(value === true || value === 1 || String(value).toUpperCase() === "OPEN"){ return "OPEN"; }
 return "CLOSED";
 }
+
 function escapeHTML(value){
-return String(value).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#039;");
+return String(value)
+.replace(/&/g, "&amp;")
+.replace(/</g, "&lt;")
+.replace(/>/g, "&gt;")
+.replace(/"/g, "&quot;")
+.replace(/'/g, "&#39;");
 }
+
 function escapeJS(value){
-return String(value).replace(/\\/g,"\\\\").replace(/'/g,"\\'");
+return String(value)
+.replace(/\\/g, "\\\\")
+.replace(/'/g, "\\'")
+.replace(/"/g, '\\"')
+.replace(/\n/g, "\\n")
+.replace(/\r/g, "\\r");
 }
-window.addEventListener("load", function(){ console.log("AQUASENSE horizontal multi-master dashboard loaded."); });
 </script>
 </body>
 </html>
