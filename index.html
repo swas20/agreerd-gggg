@@ -509,9 +509,8 @@ footer{ background:#263238; color:white; text-align:center; padding:12px; font-s
 <script>
 const MQTT_BROKER = "wss://broker.hivemq.com:8884/mqtt";
 const MQTT_ALL_LIVE_TOPIC = "aquasense/+/live";
-const MASTER_ONLINE_TIMEOUT_MS = 30000;
+const MASTER_ONLINE_TIMEOUT_MS = 120000;
 
-// Independent state per masterId
 const masterNodes = new Map();
 let masterSearchQuery = "";
 let activePopupMasterId = "";
@@ -560,13 +559,17 @@ reconnectPeriod: 5000,
 keepalive: 60
 });
 mqttClient.on("connect", function(){
+console.log("Browser MQTT connected:", MQTT_BROKER);
 setMQTTStatus("MQTT Connected", true);
-mqttClient.subscribe(MQTT_ALL_LIVE_TOPIC, { qos: 0 });
+mqttClient.subscribe(MQTT_ALL_LIVE_TOPIC, { qos: 0 }, function(err){
+if(err) console.error("MQTT subscribe error:", err);
+});
 });
 mqttClient.on("message", function(topic, message){
 if(!topic.endsWith("/live")) return;
 try{
 const parsed = JSON.parse(message.toString());
+console.log("Browser MQTT RX:", topic, parsed);
 handleMasterTelemetry(topic, parsed);
 } catch(error){
 console.error("Invalid MQTT JSON on topic", topic, ":", error);
@@ -574,7 +577,10 @@ console.error("Invalid MQTT JSON on topic", topic, ":", error);
 });
 mqttClient.on("reconnect", function(){ setMQTTStatus("Reconnecting...", false); });
 mqttClient.on("offline", function(){ setMQTTStatus("MQTT Offline", false); });
-mqttClient.on("error", function(){ setMQTTStatus("MQTT Error", false); });
+mqttClient.on("error", function(error){
+console.error("Browser MQTT error:", error);
+setMQTTStatus("MQTT Error", false);
+});
 mqttClient.on("close", function(){ setMQTTStatus("MQTT Disconnected", false); });
 }
 
